@@ -1,0 +1,11 @@
+{
+  "KPackageStructure": "Plasma/Applet",
+  "KPlugin": {
+    "Id": "org.naeru.kmdtop",
+    "Name": "Konsole Desktop Widget",
+    "Description": "Displays command output styled from a Konsole profile",
+    "Version": "0.1.0",
+    "Category": "System Information"
+  },
+  "X-Plasma-API-Minimum-Version": "6.0"
+}

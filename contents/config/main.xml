@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0
+      http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+    <kcfgfile name=""/>
+
+    <group name="General">
+        <entry name="command" type="String">
+            <label>Shell command to execute</label>
+            <default>fastfetch</default>
+        </entry>
+        <entry name="pollingRateMs" type="Int">
+            <label>Polling rate in milliseconds (0 for manual/startup only)</label>
+            <default>1000</default>
+        </entry>
+        <entry name="profileName" type="String">
+            <label>Selected Konsole profile name (empty uses default)</label>
+            <default></default>
+        </entry>
+        <entry name="useProfileFont" type="Bool">
+            <label>Use font typeface and size from the selected Konsole profile</label>
+            <default>true</default>
+        </entry>
+        <entry name="customFontFamily" type="String">
+            <label>Custom font typeface</label>
+            <default>Monospace</default>
+        </entry>
+        <entry name="customFontSize" type="Int">
+            <label>Custom font size in points</label>
+            <default>10</default>
+        </entry>
+        <entry name="colorMode" type="String">
+            <label>Color theme mode: profile or monochrome</label>
+            <default>profile</default>
+        </entry>
+        <entry name="monochromeColor" type="String">
+            <label>Foreground text color for custom monochrome theme</label>
+            <default>#fcfcfc</default>
+        </entry>
+        <entry name="monochromeBackgroundColor" type="String">
+            <label>Background color for custom monochrome theme</label>
+            <default>#1e1e1e</default>
+        </entry>
+        <entry name="useProfileOpacity" type="Bool">
+            <label>Use background opacity from Konsole color scheme</label>
+            <default>false</default>
+        </entry>
+        <entry name="backgroundOpacity" type="Int">
+            <label>Widget background opacity percentage (0-100)</label>
+            <default>85</default>
+        </entry>
+        <entry name="imageMaxWidth" type="Int">
+            <label>Maximum width in pixels for iTerm2 inline images</label>
+            <default>220</default>
+        </entry>
+    </group>
+</kcfg>
