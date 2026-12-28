@@ -98,7 +98,7 @@ kpackagetool6 -t Plasma/Applet -r org.naeru.kmdtop
 *(Optional)* Package as a `.plasmoid` file for sharing or importing via **Add Widgets → Get New Widgets → Install Widget From Local File**:
 
 ```bash
-zip -r org.naeru.kmdtop.plasmoid metadata.json LICENSE contents/
+zip -r org.naeru.kmdtop.plasmoid metadata.json LICENSE README.md assets/logo.png contents/ -x "*/__pycache__/*" "*.pyc"
 ```
 
 ### 3. Add to Your Desktop

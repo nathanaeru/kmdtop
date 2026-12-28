@@ -1,11 +1,20 @@
 {
   "KPackageStructure": "Plasma/Applet",
   "KPlugin": {
-    "Id": "org.naeru.kmdtop",
-    "Name": "Konsole Desktop Widget",
+    "Authors": [
+      {
+        "Name": "nathanaeru",
+        "Email": "naerunai@gmail.com"
+      }
+    ],
+    "Category": "System Information",
     "Description": "Displays command output styled from a Konsole profile",
+    "Icon": "assets/logo.png",
+    "Id": "org.naeru.kmdtop",
+    "License": "MIT",
+    "Name": "Konsole Desktop Widget",
     "Version": "0.1.0",
-    "Category": "System Information"
+    "Website": "https://github.com/nathanaeru/kmdtop"
   },
   "X-Plasma-API-Minimum-Version": "6.0"
 }
