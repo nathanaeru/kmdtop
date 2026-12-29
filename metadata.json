@@ -9,7 +9,7 @@
     ],
     "Category": "System Information",
     "Description": "Displays command output styled from a Konsole profile",
-    "Icon": "assets/logo.png",
+    "Icon": "terminal",
     "Id": "org.naeru.kmdtop",
     "License": "MIT",
     "Name": "Konsole Desktop Widget",

@@ -134,6 +134,11 @@ df -h -x tmpfs -x devtmpfs
 uptime && echo && free -h
 cal
 ls --color=always -la ~
+top -b -n 1
+
+# Time and weather
+date +%T | figlet
+curl wttr.in
 ```
 
 ---
