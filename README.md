@@ -11,15 +11,15 @@ A KDE Plasma 6 desktop widget (Plasmoid) that runs any shell command or pipeline
 
 ## Features
 
-- **Works with any CLI command or pipeline** — Run `fastfetch`, `sensors`, `df -h`, `uptime`, `cal`, `ls --color=always`, `git status`, `curl -s wttr.in`, or any custom Bash script/pipeline inside a real PTY with dynamic column sizing.
+- **Works with any CLI command, pipeline, or live TUI app** — Run one-shot commands (`fastfetch`, `sensors`, `df -h`, `uptime`, `cal`, `ls --color=always`, `git status`, `curl -s wttr.in`) OR continuously running TUI/streaming apps (`htop`, `btop`, `top`, `nvtop`, `watch`, `tail -f`, `ping`) inside a real PTY with dynamic `SIGWINCH` resizing.
 - **Konsole profile & color scheme integration** — Automatically discovers `.profile` and `.colorscheme` files in `~/.local/share/konsole/` (with fallback to `/usr/share/konsole/` and `Parent=` inheritance), applying the profile's font, foreground/background colors, 16-color ANSI palette, `BoldIntense`, and opacity.
-- **Full ANSI & VT100 rendering** — Interprets 2D cursor positioning, carriage-return overwrites, 16-color, 256-color, and 24-bit truecolor SGR codes, plus bold, dim, italic, underline, strikethrough, and inverse styling.
+- **Full ANSI & VT100 rendering** — Interprets alternate screen buffers (`?1049h`), BCE background fills, DEC box-drawing characters, 2D cursor positioning, carriage-return overwrites, 16-color, 256-color, and 24-bit truecolor SGR codes, plus bold, dim, italic, underline, strikethrough, and inverse styling.
 - **iTerm2 inline images (OSC 1337)** — Detects and decodes `\x1b]1337;File=...:<base64>` payloads (supporting both BEL `\x07` and ST `\x1b\\` terminators) and renders the image alongside the text output without leaking raw Base64.
 - **Custom font override** — Use the font from your selected Konsole profile or pick any custom typeface (via dropdown or native font dialog) and point size (`6`–`72 pt`).
 - **Profile colors or Custom Monochrome theme** — Switch between full Konsole ANSI color schemes or a custom monochrome theme with native color pickers and `#RRGGBB` hex inputs for both text and background (preserving bold, dim, italic, underline, and inverse attributes).
 - **Adjustable background opacity** — Smoothly tune widget transparency from `0%` (floating directly over your wallpaper) to `100%`, or inherit opacity from your Konsole color scheme.
-- **Configurable polling rate** — Refresh automatically in milliseconds (default `1000 ms` / `1 s`), set `0` for startup/manual-only mode, or trigger an on-demand refresh via the hover button or right-click menu.
-- **Selectable & scrollable output** — Copy text directly from the desktop widget and scroll when output exceeds the widget bounds.
+- **Configurable polling rate & Live TUI mode** — Refresh one-shot commands automatically in milliseconds (default `1000 ms` / `1 s`), or set to `0` to enable **Live / App-managed streaming mode** where continuous TUI apps (`htop`, `btop`, `top`, `tail -f`) stay running and push screen updates whenever the app refreshes itself.
+- **Copy & Refresh corner controls** — Hover near the top-right corner to reveal **Copy Output** (copies plain text to the clipboard with feedback) and **Refresh Output**, or use the right-click context menu. Output is also selectable and scrollable.
 
 ---
 
@@ -114,7 +114,7 @@ Right-click the widget and choose **Configure Konsole Desktop Widget…**:
 | Setting | Description |
 | :--- | :--- |
 | **Shell command** | Any command or pipeline to run (default: `fastfetch`). |
-| **Polling rate (ms)** | Auto-refresh interval in milliseconds (default: `1000` ms / `1 s`). Set to `0` for startup/manual refresh only. |
+| **Polling rate (ms)** | Auto-refresh interval in milliseconds (default: `1000` ms / `1 s`). Set to `0` for **Live / App-managed mode** (continuous TUI/streaming apps like `htop`, `btop`, `top`, `tail -f`, or one-shot commands refreshed manually). |
 | **Konsole Profile** | Choose any profile from `~/.local/share/konsole/` (or `/usr/share/konsole/`), or leave on **Auto (Konsole Default)**. |
 | **Font source / Typeface / Size** | Inherit the font from the Konsole profile or uncheck to choose a custom font family and size (`6`–`72 pt`). |
 | **Color theme** | Choose **Use Konsole profile colors** (full ANSI palette) or **Custom monochrome theme** (pick custom text and background colors via color picker or hex input). |

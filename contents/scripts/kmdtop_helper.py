@@ -7,31 +7,41 @@ Responsibilities:
    (~/.local/share/konsole/ with fallback to /usr/share/konsole/).
 2. Execute any configured shell command inside a PTY configured for
    256-color/truecolor ANSI and iTerm2 OSC 1337 inline images.
-3. Extract OSC 1337 inline image payloads into data URIs without
-   leaking raw base64 into the text output.
-4. Render ANSI cursor positioning and SGR sequences through a lightweight
-   2D virtual terminal grid into Qt-compatible RichText HTML, supporting
-   both Konsole profile color palettes and custom monochrome themes.
+3. Support both:
+   - One-shot polling mode (--run) for commands refreshed on a timer.
+   - Continuous live-streaming mode (--start-stream / --stream-daemon)
+     for persistent TUI and streaming apps (htop, btop, top, tail -f,
+     watch, ping, etc.) using an ephemeral localhost HTTP long-poll API
+     with automatic resize (SIGWINCH) and orphan watchdog cleanup.
+4. Render ANSI/VT100 cursor positioning, BCE background fills, alternate
+   screen buffers, DEC line-drawing graphics, SGR styling, and OSC 1337
+   inline images into Qt-compatible RichText HTML.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import codecs
 import configparser
 import fcntl
 import html
+import http.server
 import json
 import os
 import pty
 import re
+import secrets
 import select
+import signal
 import struct
 import subprocess
 import sys
 import termios
+import threading
 import time
 import unicodedata
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -69,6 +79,35 @@ DEFAULT_PALETTE: Dict[str, str] = {
 DEFAULT_FONT_FAMILY = "Monospace"
 DEFAULT_FONT_SIZE = 10
 
+# DEC Special Graphics character set (active after ESC ( 0)
+DEC_SPECIAL_GRAPHICS: Dict[str, str] = {
+    "`": "◆",
+    "a": "▒",
+    "f": "°",
+    "g": "±",
+    "j": "┘",
+    "k": "┐",
+    "l": "┌",
+    "m": "└",
+    "n": "┼",
+    "o": "⎺",
+    "p": "⎻",
+    "q": "─",
+    "r": "⎼",
+    "s": "⎽",
+    "t": "├",
+    "u": "┤",
+    "v": "┴",
+    "w": "┬",
+    "x": "│",
+    "y": "≤",
+    "z": "≥",
+    "{": "π",
+    "|": "≠",
+    "}": "£",
+    "~": "·",
+}
+
 
 def read_ini(path: Path) -> configparser.ConfigParser:
     parser = configparser.ConfigParser(interpolation=None, strict=False)
@@ -97,7 +136,6 @@ def rgb_to_hex(value: str) -> Optional[str]:
         if len(hex_part) == 6 and all(c in "0123456789abcdefABCDEF" for c in hex_part):
             return f"#{hex_part.lower()}"
         if len(hex_part) == 8 and all(c in "0123456789abcdefABCDEF" for c in hex_part):
-            # Qt #AARRGGBB -> #RRGGBB
             return f"#{hex_part[2:].lower()}"
         return None
     parts = [p.strip() for p in text.split(",")]
@@ -358,22 +396,20 @@ def resolve_profile(requested_name: str) -> Dict[str, object]:
     }
 
 
-def run_command_pty(
-    command: str, cols: int = 120, rows: int = 60, timeout: float = 15.0
-) -> Tuple[str, int]:
-    """Run any shell command inside a PTY so CLI tools emit ANSI colors and OSC 1337 images cleanly."""
+def spawn_pty_process(
+    command: str, cols: int, rows: int
+) -> Tuple[int, subprocess.Popen[bytes]]:
+    """Spawn command inside a configured PTY and return (master_fd, proc)."""
     cols = max(20, min(400, cols))
-    rows = max(10, min(200, rows))
+    rows = max(5, min(200, rows))
     master_fd, slave_fd = pty.openpty()
 
-    # Configure window size (rows, cols, xpix, ypix)
     xpix = cols * 8
     ypix = rows * 18
     fcntl.ioctl(
         slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, xpix, ypix)
     )
 
-    # Disable echo so terminal query replies don't leak into output
     try:
         attrs = termios.tcgetattr(slave_fd)
         attrs[3] &= ~termios.ECHO
@@ -402,7 +438,9 @@ def run_command_pty(
         }
     )
 
-    shell = "/bin/bash" if os.path.isfile("/bin/bash") else (env.get("SHELL") or "/bin/sh")
+    shell = (
+        "/bin/bash" if os.path.isfile("/bin/bash") else (env.get("SHELL") or "/bin/sh")
+    )
     if not os.path.isfile(shell):
         shell = "/bin/sh"
 
@@ -411,7 +449,13 @@ def run_command_pty(
     # "Shell: Konsole Desktop Widget" instead of "kmdtop_helper.py".
     shell_label = "Konsole Desktop Widget"
     proc = subprocess.Popen(
-        [shell_label, "-c", 'eval "$1"; __kmdtop_rc=$?; exit $__kmdtop_rc', shell_label, command],
+        [
+            shell_label,
+            "-c",
+            'eval "$1"; __kmdtop_rc=$?; exit $__kmdtop_rc',
+            shell_label,
+            command,
+        ],
         executable=shell,
         stdin=slave_fd,
         stdout=slave_fd,
@@ -421,7 +465,69 @@ def run_command_pty(
         close_fds=True,
     )
     os.close(slave_fd)
+    return master_fd, proc
 
+
+def reply_terminal_queries(master_fd: int, data: bytes, cols: int, rows: int) -> None:
+    xpix = cols * 8
+    ypix = rows * 18
+    if b"\x1b[6n" in data:
+        try:
+            os.write(master_fd, b"\x1b[15;25R")
+        except OSError:
+            pass
+    if b"\x1b[14t" in data:
+        try:
+            os.write(master_fd, f"\x1b[4;{ypix};{xpix}t".encode("ascii"))
+        except OSError:
+            pass
+    if b"\x1b[16t" in data:
+        try:
+            os.write(master_fd, b"\x1b[6;18;8t")
+        except OSError:
+            pass
+    if b"\x1b[18t" in data:
+        try:
+            os.write(master_fd, f"\x1b[8;{rows};{cols}t".encode("ascii"))
+        except OSError:
+            pass
+
+
+def terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=0.4)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def run_command_pty(
+    command: str, cols: int = 120, rows: int = 60, timeout: float = 15.0
+) -> Tuple[str, int]:
+    """Run a one-shot shell command inside a PTY."""
+    master_fd, proc = spawn_pty_process(command, cols=cols, rows=rows)
     chunks: List[bytes] = []
     deadline = time.monotonic() + timeout
 
@@ -429,8 +535,10 @@ def run_command_pty(
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                proc.kill()
-                chunks.append(b"\n[Command timed out]")
+                terminate_process_group(proc)
+                chunks.append(
+                    b"\n[Command timed out - set Polling rate to 0 for live TUI/streaming apps]"
+                )
                 break
 
             wait_time = min(0.15, remaining)
@@ -449,28 +557,7 @@ def run_command_pty(
                 break
 
             chunks.append(data)
-
-            # Reply to standard terminal capability/cursor queries if a CLI tool asks
-            if b"\x1b[6n" in data:
-                try:
-                    os.write(master_fd, b"\x1b[15;25R")
-                except OSError:
-                    pass
-            if b"\x1b[14t" in data:
-                try:
-                    os.write(master_fd, f"\x1b[4;{ypix};{xpix}t".encode("ascii"))
-                except OSError:
-                    pass
-            if b"\x1b[16t" in data:
-                try:
-                    os.write(master_fd, b"\x1b[6;18;8t")
-                except OSError:
-                    pass
-            if b"\x1b[18t" in data:
-                try:
-                    os.write(master_fd, f"\x1b[8;{rows};{cols}t".encode("ascii"))
-                except OSError:
-                    pass
+            reply_terminal_queries(master_fd, data, cols, rows)
     finally:
         try:
             os.close(master_fd)
@@ -480,7 +567,7 @@ def run_command_pty(
     try:
         returncode = proc.wait(timeout=2.0)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        terminate_process_group(proc)
         returncode = -1
 
     raw_text = b"".join(chunks).decode("utf-8", errors="replace")
@@ -700,277 +787,1121 @@ def parse_csi_params(param_str: str) -> List[int]:
 TOKEN_RE = re.compile(
     r"(?P<csi>\x1b\[[0-?]*[ -/]*[@-~])"
     r"|(?P<osc>\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))"
-    r"|(?P<esc2>\x1b[@-Z\\-_]|\x1b[()#][0-9A-Za-z])"
+    r"|(?P<charset>\x1b[()][0-9A-Za-z])"
+    r"|(?P<esc2>\x1b[@-Z\\-_78=>])"
     r"|(?P<ctrl>[\r\n\t\b])"
     r"|(?P<text>[^\x1b\r\n\t\b]+)"
 )
 
 
-def render_ansi_to_html(
-    text: str,
-    palette: Dict[str, str],
-    bold_intense: bool = True,
-    dedent_shared_margin: bool = False,
-    monochrome: bool = False,
-) -> Tuple[str, str, str]:
+def split_incomplete_escape(buf: str) -> Tuple[str, str]:
     """
-    Interpret ANSI CSI cursor positioning & SGR codes on a virtual 2D grid,
-    returning (rich_html, plain_text).
+    If buf ends with an incomplete ANSI CSI/OSC/ESC sequence (split across
+    PTY reads), return (complete_prefix, incomplete_tail).
     """
-    default_style = CellStyle()
-    grid: List[List[Tuple[str, CellStyle]]] = [[]]
-    row = 0
-    col = 0
-    style = default_style
+    last_esc = buf.rfind("\x1b")
+    if last_esc == -1:
+        return buf, ""
+    tail = buf[last_esc:]
+    if len(tail) == 1:
+        return buf[:last_esc], tail
+    second = tail[1]
+    if second == "[":
+        # CSI ends with a byte in 0x40..0x7E
+        for idx in range(2, len(tail)):
+            if 0x40 <= ord(tail[idx]) <= 0x7E:
+                return buf, ""
+        return buf[:last_esc], tail
+    if second == "]":
+        # OSC ends with BEL (\x07) or ST (\x1b\\)
+        if "\x07" in tail or "\x1b\\" in tail[2:]:
+            return buf, ""
+        # Safety cap against malformed unterminated OSC
+        if len(tail) > 8 * 1024 * 1024:
+            return buf, ""
+        return buf[:last_esc], tail
+    if second in ("(", ")"):
+        if len(tail) < 3:
+            return buf[:last_esc], tail
+        return buf, ""
+    return buf, ""
 
-    def ensure_row(r: int) -> None:
-        while len(grid) <= r:
-            grid.append([])
 
-    def put_char(ch: str) -> None:
-        nonlocal col
-        ensure_row(row)
-        line = grid[row]
-        while len(line) <= col:
-            line.append((" ", default_style))
-        line[col] = (ch, style)
-        width = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-        col += 1
-        if width == 2:
-            while len(line) <= col:
-                line.append((" ", default_style))
-            line[col] = ("", style)  # continuation cell for wide character
-            col += 1
+class VirtualTerminal:
+    """
+    Stateful VT100/xterm virtual terminal supporting both one-shot CLI tools
+    and persistent full-screen TUI apps (htop, btop, top, watch, tail -f, etc.).
+    """
 
-    for match in TOKEN_RE.finditer(text):
-        kind = match.lastgroup
-        val = match.group()
+    def __init__(
+        self,
+        cols: int,
+        rows: int,
+        palette: Dict[str, str],
+        bold_intense: bool = True,
+        monochrome: bool = False,
+        stream_viewport: bool = False,
+    ) -> None:
+        self.cols = max(20, min(400, cols))
+        self.rows = max(5, min(200, rows))
+        self.palette = palette
+        self.bold_intense = bold_intense
+        self.monochrome = monochrome
+        self.stream_viewport = stream_viewport
 
-        if kind == "text":
-            for ch in val:
-                if ord(ch) < 32:
-                    continue
-                put_char(ch)
-        elif kind == "ctrl":
-            if val == "\r":
-                col = 0
-            elif val == "\n":
-                row += 1
-                col = 0
-                ensure_row(row)
-            elif val == "\t":
-                next_tab = ((col // 8) + 1) * 8
-                while col < next_tab:
-                    put_char(" ")
-            elif val == "\b":
-                col = max(0, col - 1)
-        elif kind == "csi":
-            final = val[-1]
-            body = val[2:-1]
-            if body.startswith(("?", ">", "<", "=")):
-                continue
-            params = parse_csi_params(body)
+        self.default_style = CellStyle()
+        self.grid: List[List[Tuple[str, CellStyle]]] = [[]]
+        self.saved_main_grid: Optional[List[List[Tuple[str, CellStyle]]]] = None
+        self.saved_main_cursor: Tuple[int, int] = (0, 0)
+        self.in_alt_screen = False
 
-            if final == "m":
-                style = apply_sgr(style, params, palette)
-            elif final == "A":  # CUU: cursor up
-                n = params[0] if params and params[0] > 0 else 1
-                row = max(0, row - n)
-            elif final == "B":  # CUD: cursor down
-                n = params[0] if params and params[0] > 0 else 1
-                row += n
-                ensure_row(row)
-            elif final == "C":  # CUF: cursor forward
-                n = params[0] if params and params[0] > 0 else 1
-                col += n
-            elif final == "D":  # CUB: cursor back
-                n = params[0] if params and params[0] > 0 else 1
-                col = max(0, col - n)
-            elif final == "E":  # CNL: next line
-                n = params[0] if params and params[0] > 0 else 1
-                row += n
-                col = 0
-                ensure_row(row)
-            elif final == "F":  # CPL: previous line
-                n = params[0] if params and params[0] > 0 else 1
-                row = max(0, row - n)
-                col = 0
-            elif final == "G":  # CHA: cursor horizontal absolute (1-based)
-                target = params[0] if params and params[0] > 0 else 1
-                col = max(0, target - 1)
-            elif final == "d":  # VPA: vertical position absolute (1-based)
-                target = params[0] if params and params[0] > 0 else 1
-                row = max(0, target - 1)
-                ensure_row(row)
-            elif final in ("H", "f"):  # CUP: cursor position (1-based row;col)
-                r_target = params[0] if len(params) >= 1 and params[0] > 0 else 1
-                c_target = params[1] if len(params) >= 2 and params[1] > 0 else 1
-                row = max(0, r_target - 1)
-                col = max(0, c_target - 1)
-                ensure_row(row)
-            elif final == "X":  # ECH: erase characters
-                n = params[0] if params and params[0] > 0 else 1
-                ensure_row(row)
-                line = grid[row]
-                for idx in range(col, min(col + n, len(line))):
-                    line[idx] = (" ", default_style)
-            elif final == "P":  # DCH: delete characters
-                n = params[0] if params and params[0] > 0 else 1
-                ensure_row(row)
-                del grid[row][col : col + n]
-            elif final == "K":  # EL: erase in line
-                mode = params[0] if params else 0
-                ensure_row(row)
-                line = grid[row]
-                if mode == 0:
-                    del line[col:]
-                elif mode == 1:
-                    for idx in range(min(col + 1, len(line))):
-                        line[idx] = (" ", default_style)
-                elif mode == 2:
-                    line.clear()
-            elif final == "J":  # ED: erase in display
-                mode = params[0] if params else 0
-                if mode in (2, 3):
-                    grid = [[]]
-                    row = 0
-                    col = 0
-                elif mode == 0:
-                    ensure_row(row)
-                    del grid[row][col:]
-                    del grid[row + 1 :]
-        elif kind in ("osc", "esc2"):
-            continue
+        self.row = 0
+        self.col = 0
+        self.saved_cursor: Tuple[int, int] = (0, 0)
+        self.scroll_top = 0
+        self.scroll_bottom = self.rows - 1
+        self.style = self.default_style
+        self.dec_graphics = False
+        self.last_char = " "
 
-    # Trim trailing whitespace cells (keeping colored background spaces intact in color mode)
-    trimmed_rows: List[List[Tuple[str, CellStyle]]] = []
-    for line in grid:
-        end = len(line)
-        while end > 0:
-            ch, st = line[end - 1]
-            has_visible_bg = (not monochrome and st.bg is not None) or st.inverse
-            if ch == " " and not has_visible_bg and not st.underline:
-                end -= 1
+        self.pending_tail = ""
+        self.image_data_uri = ""
+        self.has_image = False
+
+    def resize(self, cols: int, rows: int) -> None:
+        self.cols = max(20, min(400, cols))
+        self.rows = max(5, min(200, rows))
+        self.scroll_top = 0
+        self.scroll_bottom = self.rows - 1
+        if self.in_alt_screen:
+            while len(self.grid) < self.rows:
+                self.grid.append([])
+            if len(self.grid) > self.rows:
+                self.grid = self.grid[: self.rows]
+            self.row = min(self.row, self.rows - 1)
+            self.col = min(self.col, self.cols - 1)
+
+    def _erase_style(self) -> CellStyle:
+        # BCE (Background Color Erase): preserve current background color on erase ops
+        if self.style.bg is not None:
+            return CellStyle(bg=self.style.bg)
+        return self.default_style
+
+    def _ensure_row(self, r: int) -> None:
+        while len(self.grid) <= r:
+            self.grid.append([])
+
+    def _scroll_region_up(self, count: int = 1) -> None:
+        top = max(0, self.scroll_top)
+        bottom = min(self.rows - 1, self.scroll_bottom)
+        self._ensure_row(bottom)
+        for _ in range(max(1, count)):
+            if top <= bottom < len(self.grid):
+                del self.grid[top]
+                self.grid.insert(bottom, [])
+
+    def _scroll_region_down(self, count: int = 1) -> None:
+        top = max(0, self.scroll_top)
+        bottom = min(self.rows - 1, self.scroll_bottom)
+        self._ensure_row(bottom)
+        for _ in range(max(1, count)):
+            if top <= bottom < len(self.grid):
+                del self.grid[bottom]
+                self.grid.insert(top, [])
+
+    def _newline(self) -> None:
+        if self.in_alt_screen:
+            if self.row == self.scroll_bottom:
+                self._scroll_region_up(1)
             else:
-                break
-        trimmed_rows.append(line[:end])
+                self.row = min(self.rows - 1, self.row + 1)
+            self._ensure_row(self.row)
+        else:
+            self.row += 1
+            self._ensure_row(self.row)
+            if self.stream_viewport and len(self.grid) > self.rows:
+                overflow = len(self.grid) - self.rows
+                del self.grid[:overflow]
+                self.row = max(0, self.row - overflow)
 
-    while trimmed_rows and not trimmed_rows[0]:
-        trimmed_rows.pop(0)
-    while trimmed_rows and not trimmed_rows[-1]:
-        trimmed_rows.pop()
+    def _put_char(self, ch: str) -> None:
+        if self.dec_graphics and ch in DEC_SPECIAL_GRAPHICS:
+            ch = DEC_SPECIAL_GRAPHICS[ch]
+        self.last_char = ch
 
-    # If an inline image was extracted and text was shifted right to make room for it,
-    # strip the shared left blank gutter (>= 4 spaces) so text sits cleanly next to Image.
-    if dedent_shared_margin and trimmed_rows:
-        min_indent: Optional[int] = None
-        for line in trimmed_rows:
-            if not line:
+        if self.in_alt_screen and self.col >= self.cols:
+            # Clamp to last column on alt screen (matches ncurses/htop behavior)
+            self.col = self.cols - 1
+
+        self._ensure_row(self.row)
+        line = self.grid[self.row]
+        while len(line) <= self.col:
+            line.append((" ", self.default_style))
+        line[self.col] = (ch, self.style)
+
+        width = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        self.col += 1
+        if width == 2:
+            if not self.in_alt_screen or self.col < self.cols:
+                while len(line) <= self.col:
+                    line.append((" ", self.default_style))
+                line[self.col] = ("", self.style)
+                self.col += 1
+
+    def _enter_alt_screen(self) -> None:
+        if not self.in_alt_screen:
+            self.saved_main_grid = self.grid
+            self.saved_main_cursor = (self.row, self.col)
+            self.in_alt_screen = True
+            self.grid = [[] for _ in range(self.rows)]
+            self.row = 0
+            self.col = 0
+            self.scroll_top = 0
+            self.scroll_bottom = self.rows - 1
+
+    def _leave_alt_screen(self) -> None:
+        if self.in_alt_screen:
+            self.in_alt_screen = False
+            if self.saved_main_grid is not None:
+                self.grid = self.saved_main_grid
+                self.saved_main_grid = None
+                self.row, self.col = self.saved_main_cursor
+            self.scroll_top = 0
+            self.scroll_bottom = self.rows - 1
+
+    def feed(self, chunk: str) -> None:
+        data = self.pending_tail + chunk
+        complete, self.pending_tail = split_incomplete_escape(data)
+        if not complete:
+            return
+
+        cleaned, images = extract_osc1337_images(complete)
+        if images:
+            self.image_data_uri = str(images[-1]["dataUri"])
+            self.has_image = True
+
+        for match in TOKEN_RE.finditer(cleaned):
+            kind = match.lastgroup
+            val = match.group()
+
+            if kind == "text":
+                for ch in val:
+                    if ord(ch) < 32:
+                        continue
+                    self._put_char(ch)
+            elif kind == "ctrl":
+                if val == "\r":
+                    self.col = 0
+                elif val == "\n":
+                    self._newline()
+                    self.col = 0
+                elif val == "\t":
+                    next_tab = ((self.col // 8) + 1) * 8
+                    if self.in_alt_screen:
+                        next_tab = min(self.cols - 1, next_tab)
+                    while self.col < next_tab:
+                        self._put_char(" ")
+                elif val == "\b":
+                    self.col = max(0, self.col - 1)
+            elif kind == "charset":
+                if val.startswith("\x1b("):
+                    self.dec_graphics = val[-1] == "0"
+            elif kind == "esc2":
+                code = val[1:]
+                if code == "7":
+                    self.saved_cursor = (self.row, self.col)
+                elif code == "8":
+                    self.row, self.col = self.saved_cursor
+                elif code == "M":  # RI: reverse index
+                    if self.in_alt_screen and self.row == self.scroll_top:
+                        self._scroll_region_down(1)
+                    else:
+                        self.row = max(0, self.row - 1)
+                elif code == "D":  # IND: index
+                    self._newline()
+                elif code == "E":  # NEL: next line
+                    self._newline()
+                    self.col = 0
+                elif code == "c":  # RIS: reset
+                    self.grid = (
+                        [[] for _ in range(self.rows)] if self.in_alt_screen else [[]]
+                    )
+                    self.row = 0
+                    self.col = 0
+                    self.style = self.default_style
+                    self.dec_graphics = False
+            elif kind == "csi":
+                final = val[-1]
+                body = val[2:-1]
+
+                # Handle DEC private modes (e.g. ?1049h / ?1049l for alt screen)
+                if body.startswith("?"):
+                    modes = parse_csi_params(body[1:])
+                    if final == "h":
+                        for m in modes:
+                            if m in (47, 1047, 1049):
+                                self._enter_alt_screen()
+                    elif final == "l":
+                        for m in modes:
+                            if m in (47, 1047, 1049):
+                                self._leave_alt_screen()
+                    continue
+
+                if body.startswith((">", "<", "=")):
+                    continue
+
+                params = parse_csi_params(body)
+
+                if final == "m":
+                    self.style = apply_sgr(self.style, params, self.palette)
+                elif final == "A":  # CUU
+                    n = params[0] if params and params[0] > 0 else 1
+                    self.row = max(0, self.row - n)
+                elif final == "B":  # CUD
+                    n = params[0] if params and params[0] > 0 else 1
+                    self.row += n
+                    if self.in_alt_screen:
+                        self.row = min(self.rows - 1, self.row)
+                    self._ensure_row(self.row)
+                elif final == "C":  # CUF
+                    n = params[0] if params and params[0] > 0 else 1
+                    self.col += n
+                    if self.in_alt_screen:
+                        self.col = min(self.cols - 1, self.col)
+                elif final == "D":  # CUB
+                    n = params[0] if params and params[0] > 0 else 1
+                    self.col = max(0, self.col - n)
+                elif final == "E":  # CNL
+                    n = params[0] if params and params[0] > 0 else 1
+                    self.row += n
+                    if self.in_alt_screen:
+                        self.row = min(self.rows - 1, self.row)
+                    self.col = 0
+                    self._ensure_row(self.row)
+                elif final == "F":  # CPL
+                    n = params[0] if params and params[0] > 0 else 1
+                    self.row = max(0, self.row - n)
+                    self.col = 0
+                elif final == "G":  # CHA (1-based col)
+                    target = params[0] if params and params[0] > 0 else 1
+                    self.col = max(0, target - 1)
+                    if self.in_alt_screen:
+                        self.col = min(self.cols - 1, self.col)
+                elif final == "d":  # VPA (1-based row)
+                    target = params[0] if params and params[0] > 0 else 1
+                    self.row = max(0, target - 1)
+                    if self.in_alt_screen:
+                        self.row = min(self.rows - 1, self.row)
+                    self._ensure_row(self.row)
+                elif final in ("H", "f"):  # CUP (1-based row;col)
+                    r_target = params[0] if len(params) >= 1 and params[0] > 0 else 1
+                    c_target = params[1] if len(params) >= 2 and params[1] > 0 else 1
+                    self.row = max(0, r_target - 1)
+                    self.col = max(0, c_target - 1)
+                    if self.in_alt_screen:
+                        self.row = min(self.rows - 1, self.row)
+                        self.col = min(self.cols - 1, self.col)
+                    self._ensure_row(self.row)
+                elif final == "r":  # DECSTBM scroll region
+                    top = params[0] if len(params) >= 1 and params[0] > 0 else 1
+                    bottom = (
+                        params[1] if len(params) >= 2 and params[1] > 0 else self.rows
+                    )
+                    self.scroll_top = max(0, min(self.rows - 1, top - 1))
+                    self.scroll_bottom = max(
+                        self.scroll_top, min(self.rows - 1, bottom - 1)
+                    )
+                    self.row = 0
+                    self.col = 0
+                elif final == "s":
+                    self.saved_cursor = (self.row, self.col)
+                elif final == "u":
+                    self.row, self.col = self.saved_cursor
+                elif final == "b":  # REP: repeat previous graphic char
+                    n = params[0] if params and params[0] > 0 else 1
+                    for _ in range(min(n, self.cols)):
+                        self._put_char(self.last_char)
+                elif final == "X":  # ECH: erase characters with BCE
+                    n = params[0] if params and params[0] > 0 else 1
+                    self._ensure_row(self.row)
+                    line = self.grid[self.row]
+                    est = self._erase_style()
+                    end_col = (
+                        min(self.cols, self.col + n)
+                        if self.in_alt_screen
+                        else (self.col + n)
+                    )
+                    while len(line) < end_col:
+                        line.append((" ", self.default_style))
+                    for idx in range(self.col, end_col):
+                        line[idx] = (" ", est)
+                elif final == "P":  # DCH: delete characters
+                    n = params[0] if params and params[0] > 0 else 1
+                    self._ensure_row(self.row)
+                    del self.grid[self.row][self.col : self.col + n]
+                elif final == "@":  # ICH: insert blank characters
+                    n = params[0] if params and params[0] > 0 else 1
+                    self._ensure_row(self.row)
+                    est = self._erase_style()
+                    line = self.grid[self.row]
+                    while len(line) < self.col:
+                        line.append((" ", self.default_style))
+                    for _ in range(min(n, self.cols)):
+                        line.insert(self.col, (" ", est))
+                    if self.in_alt_screen and len(line) > self.cols:
+                        del line[self.cols :]
+                elif final == "L":  # IL: insert lines in scroll region
+                    n = params[0] if params and params[0] > 0 else 1
+                    if self.scroll_top <= self.row <= self.scroll_bottom:
+                        self._ensure_row(self.scroll_bottom)
+                        for _ in range(min(n, self.rows)):
+                            if self.scroll_bottom < len(self.grid):
+                                del self.grid[self.scroll_bottom]
+                            self.grid.insert(self.row, [])
+                elif final == "M":  # DL: delete lines in scroll region
+                    n = params[0] if params and params[0] > 0 else 1
+                    if self.scroll_top <= self.row <= self.scroll_bottom:
+                        self._ensure_row(self.scroll_bottom)
+                        for _ in range(min(n, self.rows)):
+                            if self.row < len(self.grid):
+                                del self.grid[self.row]
+                                self.grid.insert(self.scroll_bottom, [])
+                elif final == "S":  # SU: scroll up
+                    n = params[0] if params and params[0] > 0 else 1
+                    self._scroll_region_up(n)
+                elif final == "T":  # SD: scroll down
+                    n = params[0] if params and params[0] > 0 else 1
+                    self._scroll_region_down(n)
+                elif final == "K":  # EL: erase in line (with BCE)
+                    mode = params[0] if params else 0
+                    self._ensure_row(self.row)
+                    line = self.grid[self.row]
+                    est = self._erase_style()
+                    if mode == 0:
+                        if est.bg is not None:
+                            while len(line) < self.cols:
+                                line.append((" ", self.default_style))
+                            for idx in range(self.col, self.cols):
+                                line[idx] = (" ", est)
+                        else:
+                            del line[self.col :]
+                    elif mode == 1:
+                        end_idx = (
+                            min(self.cols, self.col + 1)
+                            if self.in_alt_screen
+                            else (self.col + 1)
+                        )
+                        while len(line) < end_idx:
+                            line.append((" ", self.default_style))
+                        for idx in range(end_idx):
+                            line[idx] = (" ", est)
+                    elif mode == 2:
+                        if est.bg is not None:
+                            self.grid[self.row] = [(" ", est) for _ in range(self.cols)]
+                        else:
+                            line.clear()
+                elif final == "J":  # ED: erase in display (with BCE)
+                    mode = params[0] if params else 0
+                    est = self._erase_style()
+                    if mode in (2, 3):
+                        if self.in_alt_screen:
+                            if est.bg is not None:
+                                self.grid = [
+                                    [(" ", est) for _ in range(self.cols)]
+                                    for _ in range(self.rows)
+                                ]
+                            else:
+                                self.grid = [[] for _ in range(self.rows)]
+                        else:
+                            self.grid = [[]]
+                            self.row = 0
+                            self.col = 0
+                    elif mode == 0:
+                        self._ensure_row(self.row)
+                        if est.bg is not None:
+                            line = self.grid[self.row]
+                            while len(line) < self.cols:
+                                line.append((" ", self.default_style))
+                            for idx in range(self.col, self.cols):
+                                line[idx] = (" ", est)
+                            for r_idx in range(self.row + 1, len(self.grid)):
+                                self.grid[r_idx] = [
+                                    (" ", est) for _ in range(self.cols)
+                                ]
+                        else:
+                            del self.grid[self.row][self.col :]
+                            if self.in_alt_screen:
+                                for r_idx in range(self.row + 1, len(self.grid)):
+                                    self.grid[r_idx] = []
+                            else:
+                                del self.grid[self.row + 1 :]
+                    elif mode == 1:
+                        self._ensure_row(self.row)
+                        for r_idx in range(self.row):
+                            self.grid[r_idx] = (
+                                [(" ", est) for _ in range(self.cols)]
+                                if est.bg is not None
+                                else []
+                            )
+                        line = self.grid[self.row]
+                        end_idx = min(self.cols, self.col + 1)
+                        while len(line) < end_idx:
+                            line.append((" ", self.default_style))
+                        for idx in range(end_idx):
+                            line[idx] = (" ", est)
+            elif kind == "osc":
                 continue
-            indent = 0
-            while indent < len(line):
-                ch, st = line[indent]
-                has_visible_bg = (not monochrome and st.bg is not None) or st.inverse
+
+    def render(self) -> Tuple[str, str, str]:
+        """Return (rich_html, rich_body_html, plain_text) from current screen buffer."""
+        source_rows = self.grid[: self.rows] if self.in_alt_screen else self.grid
+
+        trimmed_rows: List[List[Tuple[str, CellStyle]]] = []
+        for line in source_rows:
+            end = len(line)
+            while end > 0:
+                ch, st = line[end - 1]
+                has_visible_bg = (
+                    not self.monochrome and st.bg is not None
+                ) or st.inverse
                 if ch == " " and not has_visible_bg and not st.underline:
-                    indent += 1
+                    end -= 1
                 else:
                     break
-            if indent < len(line):
-                if min_indent is None or indent < min_indent:
-                    min_indent = indent
-        if min_indent is not None and min_indent >= 4:
-            trimmed_rows = [
-                line[min_indent:] if len(line) >= min_indent else []
-                for line in trimmed_rows
-            ]
+            trimmed_rows.append(line[:end])
 
-    def resolve_css(st: CellStyle) -> str:
-        if monochrome:
-            fg: Optional[str] = None
-            bg: Optional[str] = None
-            if st.dim:
-                fg = blend_hex(palette["foreground"], palette["background"], 0.65)
-            if st.inverse:
-                fg = palette["background"]
-                bg = palette["foreground"]
+        if not self.in_alt_screen:
+            while trimmed_rows and not trimmed_rows[0]:
+                trimmed_rows.pop(0)
+            while trimmed_rows and not trimmed_rows[-1]:
+                trimmed_rows.pop()
+
+            # If an inline image was extracted and text was shifted right to make room for it,
+            # strip the shared left blank gutter (>= 4 spaces) so text sits cleanly next to Image.
+            if self.has_image and trimmed_rows:
+                min_indent: Optional[int] = None
+                for line in trimmed_rows:
+                    if not line:
+                        continue
+                    indent = 0
+                    while indent < len(line):
+                        ch, st = line[indent]
+                        has_visible_bg = (
+                            not self.monochrome and st.bg is not None
+                        ) or st.inverse
+                        if ch == " " and not has_visible_bg and not st.underline:
+                            indent += 1
+                        else:
+                            break
+                    if indent < len(line):
+                        if min_indent is None or indent < min_indent:
+                            min_indent = indent
+                if min_indent is not None and min_indent >= 4:
+                    trimmed_rows = [
+                        line[min_indent:] if len(line) >= min_indent else []
+                        for line in trimmed_rows
+                    ]
         else:
-            fg = st.fg
-            bg = st.bg
+            # In alt-screen (TUI) mode, only trim trailing completely empty bottom rows
+            while trimmed_rows and not trimmed_rows[-1]:
+                trimmed_rows.pop()
 
-            if bold_intense and st.bold and st.fg_ansi_idx is not None:
-                fg = palette[f"color{st.fg_ansi_idx}Intense"]
-            elif st.bold and fg is None and palette.get("foregroundIntense"):
-                fg = palette["foregroundIntense"]
+        palette = self.palette
+        bold_intense = self.bold_intense
+        monochrome = self.monochrome
 
-            if st.dim:
-                base_fg = fg if fg is not None else palette["foreground"]
-                fg = blend_hex(base_fg, palette["background"], 0.65)
-
-            if st.inverse:
-                eff_fg = bg if bg is not None else palette["background"]
-                eff_bg = fg if fg is not None else palette["foreground"]
-                fg, bg = eff_fg, eff_bg
-
-        props: List[str] = []
-        if fg is not None:
-            props.append(f"color:{fg}")
-        if bg is not None:
-            props.append(f"background-color:{bg}")
-        if st.bold:
-            props.append("font-weight:bold")
-        if st.italic:
-            props.append("font-style:italic")
-
-        decorations: List[str] = []
-        if st.underline:
-            decorations.append("underline")
-        if st.strikethrough:
-            decorations.append("line-through")
-        if decorations:
-            props.append(f"text-decoration:{' '.join(decorations)}")
-
-        return ";".join(props)
-
-    html_lines: List[str] = []
-    plain_lines: List[str] = []
-
-    for line in trimmed_rows:
-        line_html_parts: List[str] = []
-        line_plain_parts: List[str] = []
-
-        run_css: Optional[str] = None
-        run_chars: List[str] = []
-
-        def flush_run() -> None:
-            if not run_chars:
-                return
-            escaped = html.escape("".join(run_chars), quote=False)
-            if run_css:
-                line_html_parts.append(f'<span style="{run_css}">{escaped}</span>')
+        def resolve_css(st: CellStyle) -> str:
+            if monochrome:
+                fg: Optional[str] = None
+                bg: Optional[str] = None
+                if st.dim:
+                    fg = blend_hex(palette["foreground"], palette["background"], 0.65)
+                if st.inverse:
+                    fg = palette["background"]
+                    bg = palette["foreground"]
             else:
-                line_html_parts.append(escaped)
-            run_chars.clear()
+                fg = st.fg
+                bg = st.bg
 
-        for ch, st in line:
-            if ch == "":
-                continue
-            line_plain_parts.append(ch)
-            css = resolve_css(st)
-            if css != run_css:
-                flush_run()
-                run_css = css
-            run_chars.append(ch)
-        flush_run()
+                if bold_intense and st.bold and st.fg_ansi_idx is not None:
+                    fg = palette[f"color{st.fg_ansi_idx}Intense"]
+                elif st.bold and fg is None and palette.get("foregroundIntense"):
+                    fg = palette["foregroundIntense"]
 
-        html_lines.append("".join(line_html_parts))
-        plain_lines.append("".join(line_plain_parts))
+                if st.dim:
+                    base_fg = fg if fg is not None else palette["foreground"]
+                    fg = blend_hex(base_fg, palette["background"], 0.65)
 
-    # Emit inner HTML lines (no <pre>, because Qt's QTextHtmlParser forces <pre>
-    # to the system fixed monospace font and ignores custom font-family).
-    rich_body_html = "\n".join(html_lines)
-    rich_html = '<div style="margin:0; white-space:pre;">' + rich_body_html + "</div>"
-    plain_text = "\n".join(plain_lines)
-    return rich_html, rich_body_html, plain_text
+                if st.inverse:
+                    eff_fg = bg if bg is not None else palette["background"]
+                    eff_bg = fg if fg is not None else palette["foreground"]
+                    fg, bg = eff_fg, eff_bg
+
+            props: List[str] = []
+            if fg is not None:
+                props.append(f"color:{fg}")
+            if bg is not None:
+                props.append(f"background-color:{bg}")
+            if st.bold:
+                props.append("font-weight:bold")
+            if st.italic:
+                props.append("font-style:italic")
+
+            decorations: List[str] = []
+            if st.underline:
+                decorations.append("underline")
+            if st.strikethrough:
+                decorations.append("line-through")
+            if decorations:
+                props.append(f"text-decoration:{' '.join(decorations)}")
+
+            return ";".join(props)
+
+        html_lines: List[str] = []
+        plain_lines: List[str] = []
+
+        for line in trimmed_rows:
+            line_html_parts: List[str] = []
+            line_plain_parts: List[str] = []
+
+            run_css: Optional[str] = None
+            run_chars: List[str] = []
+
+            def flush_run() -> None:
+                if not run_chars:
+                    return
+                escaped = html.escape("".join(run_chars), quote=False)
+                if run_css:
+                    line_html_parts.append(f'<span style="{run_css}">{escaped}</span>')
+                else:
+                    line_html_parts.append(escaped)
+                run_chars.clear()
+
+            for ch, st in line:
+                if ch == "":
+                    continue
+                line_plain_parts.append(ch)
+                css = resolve_css(st)
+                if css != run_css:
+                    flush_run()
+                    run_css = css
+                run_chars.append(ch)
+            flush_run()
+
+            html_lines.append("".join(line_html_parts))
+            plain_lines.append("".join(line_plain_parts))
+
+        # Emit inner HTML lines (no <pre>, because Qt's QTextHtmlParser forces <pre>
+        # to the system fixed monospace font and ignores custom font-family).
+        rich_body_html = "\n".join(html_lines)
+        rich_html = (
+            '<div style="margin:0; white-space:pre;">' + rich_body_html + "</div>"
+        )
+        plain_text = "\n".join(plain_lines)
+        return rich_html, rich_body_html, plain_text
+
+
+def build_profile_summary(
+    profile: Dict[str, object], palette: Dict[str, str]
+) -> Dict[str, object]:
+    return {
+        "id": profile["id"],
+        "name": profile["name"],
+        "fontFamily": profile["fontFamily"],
+        "fontSize": profile["fontSize"],
+        "colorScheme": profile["colorScheme"],
+        "opacity": profile["opacity"],
+        "foreground": palette["foreground"],
+        "background": palette["background"],
+    }
+
+
+def parse_run_config(
+    args: argparse.Namespace,
+) -> Tuple[str, str, str, str, str, int, int]:
+    cmd = args.cmd
+    profile_name = args.profile
+    color_mode = args.color_mode
+    mono_fg = args.mono_fg
+    mono_bg = args.mono_bg
+    cols = args.cols
+    rows = args.rows
+
+    if args.payload_b64:
+        payload = json.loads(base64.b64decode(args.payload_b64).decode("utf-8"))
+        cmd = str(payload.get("cmd", cmd))
+        profile_name = str(payload.get("profile", profile_name))
+        color_mode = str(payload.get("colorMode", color_mode))
+        mono_fg = str(payload.get("monoFg", mono_fg))
+        mono_bg = str(payload.get("monoBg", mono_bg))
+        cols = int(payload.get("cols", cols))
+        rows = int(payload.get("rows", rows))
+
+    cmd = cmd.strip() or "fastfetch"
+    cols = max(20, min(400, cols))
+    rows = max(5, min(200, rows))
+    return cmd, profile_name, color_mode, mono_fg, mono_bg, cols, rows
+
+
+def run_stream_daemon(args: argparse.Namespace) -> int:
+    """
+    Persistent PTY + localhost HTTP long-poll daemon for continuous TUI and
+    streaming CLI apps (htop, btop, top, watch, tail -f, ping, etc.).
+    """
+    try:
+        cmd, profile_name, color_mode, mono_fg, mono_bg, cols, rows = parse_run_config(
+            args
+        )
+    except Exception as exc:
+        if args.port_fd >= 0:
+            os.write(
+                args.port_fd, (json.dumps({"error": str(exc)}) + "\n").encode("utf-8")
+            )
+            os.close(args.port_fd)
+        return 1
+
+    is_monochrome = color_mode.strip().lower() == "monochrome"
+    profile = resolve_profile(profile_name)
+    palette = dict(profile["palette"])
+    if is_monochrome:
+        palette["foreground"] = normalize_hex_color(mono_fg, "#fcfcfc")
+        palette["background"] = normalize_hex_color(mono_bg, "#1e1e1e")
+
+    profile_summary = build_profile_summary(profile, palette)
+    token = secrets.token_hex(16)
+
+    term = VirtualTerminal(
+        cols=cols,
+        rows=rows,
+        palette=palette,
+        bold_intense=bool(profile.get("boldIntense", True)),
+        monochrome=is_monochrome,
+        stream_viewport=True,
+    )
+
+    state_lock = threading.Lock()
+    state_cond = threading.Condition(state_lock)
+    state: Dict[str, object] = {
+        "seq": 0,
+        "exited": False,
+        "exitCode": 0,
+        "stopping": False,
+        "error": "",
+        "richHtml": "",
+        "richBodyHtml": "",
+        "plainText": "",
+        "imageDataUri": "",
+        "lastClientTime": time.monotonic(),
+        "finalServed": False,
+        "exitedAt": 0.0,
+        "cols": cols,
+        "rows": rows,
+    }
+
+    master_fd: Optional[int] = None
+    proc: Optional[subprocess.Popen[bytes]] = None
+
+    try:
+        master_fd, proc = spawn_pty_process(cmd, cols=cols, rows=rows)
+    except Exception as exc:
+        with state_cond:
+            state["error"] = str(exc)
+            state["exited"] = True
+            state["exitCode"] = -1
+            state["exitedAt"] = time.monotonic()
+            state["seq"] = 1
+            state_cond.notify_all()
+
+    server_ref: List[http.server.ThreadingHTTPServer] = []
+
+    def request_shutdown() -> None:
+        with state_cond:
+            if state["stopping"]:
+                return
+            state["stopping"] = True
+            state_cond.notify_all()
+        if proc is not None:
+            terminate_process_group(proc)
+        if server_ref:
+            threading.Thread(target=server_ref[0].shutdown, daemon=True).start()
+
+    def pty_reader_loop() -> None:
+        nonlocal master_fd
+        if master_fd is None or proc is None:
+            return
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        dirty = False
+        first_dirty_time = 0.0
+        last_data_time = 0.0
+        coalesce_sec = 0.04  # coalesce partial TUI frame writes (40ms)
+        max_delay_sec = 0.07  # cap latency (~15 FPS) during nonstop streaming
+
+        def flush_frame() -> None:
+            nonlocal dirty
+            with state_cond:
+                rich_html, rich_body_html, plain_text = term.render()
+                # Skip initial blank screen-clear frames (e.g. htop entering alt-screen
+                # before its first render) so the widget doesn't flash empty on startup.
+                if (
+                    int(state["seq"]) == 0
+                    and not plain_text.strip()
+                    and not term.image_data_uri
+                ):
+                    dirty = False
+                    return
+                state["richHtml"] = rich_html
+                state["richBodyHtml"] = rich_body_html
+                state["plainText"] = plain_text
+                state["imageDataUri"] = term.image_data_uri
+                state["seq"] = int(state["seq"]) + 1
+                state_cond.notify_all()
+            dirty = False
+
+        try:
+            while True:
+                with state_lock:
+                    if state["stopping"]:
+                        break
+                    cur_cols = int(state["cols"])
+                    cur_rows = int(state["rows"])
+
+                wait_timeout = 0.03 if dirty else 0.15
+                readable, _, _ = select.select([master_fd], [], [], wait_timeout)
+
+                if readable:
+                    try:
+                        raw = os.read(master_fd, 65536)
+                    except OSError:
+                        raw = b""
+
+                    if not raw:
+                        break
+
+                    reply_terminal_queries(master_fd, raw, cur_cols, cur_rows)
+                    decoded = decoder.decode(raw, final=False)
+                    if decoded:
+                        with state_lock:
+                            term.feed(decoded)
+                        now = time.monotonic()
+                        if not dirty:
+                            dirty = True
+                            first_dirty_time = now
+                        last_data_time = now
+                        if now - first_dirty_time >= max_delay_sec:
+                            flush_frame()
+                        continue
+
+                now = time.monotonic()
+                if dirty and (now - last_data_time >= coalesce_sec):
+                    flush_frame()
+
+                if not readable and proc.poll() is not None:
+                    # Drain any remaining buffered bytes before finishing
+                    while True:
+                        r2, _, _ = select.select([master_fd], [], [], 0.02)
+                        if not r2:
+                            break
+                        try:
+                            raw2 = os.read(master_fd, 65536)
+                        except OSError:
+                            break
+                        if not raw2:
+                            break
+                        decoded2 = decoder.decode(raw2, final=False)
+                        if decoded2:
+                            with state_lock:
+                                term.feed(decoded2)
+                    break
+        finally:
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                with state_lock:
+                    term.feed(tail)
+            if master_fd is not None:
+                try:
+                    os.close(master_fd)
+                except OSError:
+                    pass
+                master_fd = None
+
+            rc = proc.poll()
+            if rc is None:
+                try:
+                    rc = proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    terminate_process_group(proc)
+                    rc = -1
+
+            with state_cond:
+                rich_html, rich_body_html, plain_text = term.render()
+                state["richHtml"] = rich_html
+                state["richBodyHtml"] = rich_body_html
+                state["plainText"] = plain_text
+                state["imageDataUri"] = term.image_data_uri
+                state["exited"] = True
+                state["exitCode"] = int(rc)
+                state["exitedAt"] = time.monotonic()
+                state["seq"] = int(state["seq"]) + 1
+                state_cond.notify_all()
+
+    def watchdog_loop() -> None:
+        while True:
+            time.sleep(1.0)
+            with state_lock:
+                if state["stopping"]:
+                    return
+                now = time.monotonic()
+                idle_sec = now - float(state["lastClientTime"])
+                exited = bool(state["exited"])
+                final_served = bool(state["finalServed"])
+                exited_at = float(state["exitedAt"])
+
+            # Shut down if client hasn't polled in 15s (e.g. plasmashell closed/crashed)
+            if idle_sec > 15.0:
+                request_shutdown()
+                return
+            # Shut down cleanly shortly after one-shot command exits and client reads final frame
+            if exited and (final_served or (exited_at > 0 and now - exited_at > 10.0)):
+                time.sleep(0.25)
+                request_shutdown()
+                return
+
+    class StreamHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *log_args: object) -> None:
+            return
+
+        def _send_json(self, code: int, body: Dict[str, object]) -> None:
+            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            try:
+                self.wfile.write(raw)
+            except OSError:
+                pass
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            req_token = qs.get("token", [""])[0]
+            if not secrets.compare_digest(req_token, token):
+                self._send_json(403, {"error": "forbidden"})
+                return
+
+            with state_lock:
+                state["lastClientTime"] = time.monotonic()
+
+            if parsed.path == "/stop":
+                self._send_json(200, {"ok": True})
+                threading.Thread(target=request_shutdown, daemon=True).start()
+                return
+
+            if parsed.path == "/resize":
+                try:
+                    new_cols = max(20, min(400, int(qs.get("cols", [str(cols)])[0])))
+                    new_rows = max(5, min(200, int(qs.get("rows", [str(rows)])[0])))
+                except ValueError:
+                    self._send_json(400, {"error": "invalid dimensions"})
+                    return
+
+                with state_lock:
+                    changed = (new_cols != int(state["cols"])) or (
+                        new_rows != int(state["rows"])
+                    )
+                    state["cols"] = new_cols
+                    state["rows"] = new_rows
+                    if changed:
+                        term.resize(new_cols, new_rows)
+                        if master_fd is not None:
+                            try:
+                                fcntl.ioctl(
+                                    master_fd,
+                                    termios.TIOCSWINSZ,
+                                    struct.pack(
+                                        "HHHH",
+                                        new_rows,
+                                        new_cols,
+                                        new_cols * 8,
+                                        new_rows * 18,
+                                    ),
+                                )
+                            except OSError:
+                                pass
+                        if proc is not None and proc.poll() is None:
+                            try:
+                                os.killpg(os.getpgid(proc.pid), signal.SIGWINCH)
+                            except OSError:
+                                pass
+                self._send_json(200, {"ok": True, "cols": new_cols, "rows": new_rows})
+                return
+
+            if parsed.path == "/frame":
+                try:
+                    after = int(qs.get("after", ["0"])[0])
+                except ValueError:
+                    after = 0
+                try:
+                    wait_sec = max(0.1, min(10.0, float(qs.get("timeout", ["4.0"])[0])))
+                except ValueError:
+                    wait_sec = 4.0
+
+                deadline = time.monotonic() + wait_sec
+                with state_cond:
+                    while (
+                        int(state["seq"]) <= after
+                        and not bool(state["exited"])
+                        and not bool(state["stopping"])
+                    ):
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        state_cond.wait(timeout=rem)
+
+                    state["lastClientTime"] = time.monotonic()
+                    cur_seq = int(state["seq"])
+                    exited = bool(state["exited"])
+                    if cur_seq > after or (exited and after == 0):
+                        if exited:
+                            state["finalServed"] = True
+                        payload = {
+                            "changed": True,
+                            "seq": cur_seq,
+                            "exited": exited,
+                            "exitCode": int(state["exitCode"]),
+                            "profile": profile_summary,
+                            "imageDataUri": state["imageDataUri"],
+                            "richHtml": state["richHtml"],
+                            "richBodyHtml": state["richBodyHtml"],
+                            "plainText": state["plainText"],
+                            "error": state["error"],
+                        }
+                    else:
+                        if exited:
+                            state["finalServed"] = True
+                        payload = {
+                            "changed": False,
+                            "seq": cur_seq,
+                            "exited": exited,
+                            "exitCode": int(state["exitCode"]),
+                        }
+
+                self._send_json(200, payload)
+                return
+
+            self._send_json(404, {"error": "not found"})
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StreamHandler)
+    server.daemon_threads = True
+    server_ref.append(server)
+    port = server.server_address[1]
+
+    signal.signal(signal.SIGTERM, lambda *_: request_shutdown())
+    signal.signal(signal.SIGINT, lambda *_: request_shutdown())
+
+    reader_thread = threading.Thread(target=pty_reader_loop, daemon=True)
+    reader_thread.start()
+
+    watchdog_thread = threading.Thread(target=watchdog_loop, daemon=True)
+    watchdog_thread.start()
+
+    if args.port_fd >= 0:
+        ready_msg = (
+            json.dumps({"port": port, "pid": os.getpid(), "token": token}) + "\n"
+        )
+        try:
+            os.write(args.port_fd, ready_msg.encode("utf-8"))
+        finally:
+            try:
+                os.close(args.port_fd)
+            except OSError:
+                pass
+
+    try:
+        server.serve_forever(poll_interval=0.1)
+    finally:
+        if proc is not None:
+            terminate_process_group(proc)
+        server.server_close()
+
+    return 0
+
+
+def start_stream_launcher(args: argparse.Namespace) -> int:
+    """Spawn a detached --stream-daemon and return its ephemeral {port, pid, token} immediately."""
+    r_fd, w_fd = os.pipe()
+    os.set_inheritable(w_fd, True)
+
+    child_cmd = [
+        sys.executable,
+        os.path.abspath(__file__),
+        "--stream-daemon",
+        "--port-fd",
+        str(w_fd),
+    ]
+    if args.payload_b64:
+        child_cmd.extend(["--payload-b64", args.payload_b64])
+    else:
+        child_cmd.extend(
+            [
+                "--cmd",
+                args.cmd,
+                "--profile",
+                args.profile,
+                "--color-mode",
+                args.color_mode,
+                "--mono-fg",
+                args.mono_fg,
+                "--mono-bg",
+                args.mono_bg,
+                "--cols",
+                str(args.cols),
+                "--rows",
+                str(args.rows),
+            ]
+        )
+
+    devnull = open(os.devnull, "rb+")
+    try:
+        subprocess.Popen(
+            child_cmd,
+            stdin=devnull,
+            stdout=devnull,
+            stderr=devnull,
+            pass_fds=(w_fd,),
+            start_new_session=True,
+            close_fds=True,
+        )
+    finally:
+        devnull.close()
+        os.close(w_fd)
+
+    ready_data = b""
+    deadline = time.monotonic() + 5.0
+    try:
+        while time.monotonic() < deadline:
+            readable, _, _ = select.select([r_fd], [], [], 0.2)
+            if readable:
+                chunk = os.read(r_fd, 4096)
+                if not chunk:
+                    break
+                ready_data += chunk
+                if b"\n" in ready_data:
+                    break
+    finally:
+        os.close(r_fd)
+
+    line = ready_data.decode("utf-8", errors="replace").strip()
+    if not line:
+        print(json.dumps({"error": "Failed to start live stream daemon."}))
+        return 0
+    print(line)
+    return 0
 
 
 def main() -> int:
@@ -983,7 +1914,23 @@ def main() -> int:
     parser.add_argument(
         "--run",
         action="store_true",
-        help="Run a shell command and return styled output JSON",
+        help="Run a one-shot shell command and return styled output JSON",
+    )
+    parser.add_argument(
+        "--start-stream",
+        action="store_true",
+        help="Start a persistent live-streaming PTY daemon",
+    )
+    parser.add_argument(
+        "--stream-daemon",
+        action="store_true",
+        help="Internal: run persistent PTY HTTP daemon",
+    )
+    parser.add_argument(
+        "--port-fd",
+        type=int,
+        default=-1,
+        help="Internal: pipe fd for reporting bound port",
     )
     parser.add_argument("--cmd", default="fastfetch", help="Shell command to execute")
     parser.add_argument(
@@ -1006,7 +1953,7 @@ def main() -> int:
         "--cols", type=int, default=120, help="Virtual terminal width in columns"
     )
     parser.add_argument(
-        "--rows", type=int, default=60, help="Virtual terminal height in rows"
+        "--rows", type=int, default=40, help="Virtual terminal height in rows"
     )
     args = parser.parse_args()
 
@@ -1015,40 +1962,29 @@ def main() -> int:
         print(json.dumps({"profiles": profiles}, ensure_ascii=False))
         return 0
 
+    if args.start_stream:
+        return start_stream_launcher(args)
+
+    if args.stream_daemon:
+        return run_stream_daemon(args)
+
     if args.run:
-        cmd = args.cmd
-        profile_name = args.profile
-        color_mode = args.color_mode
-        mono_fg = args.mono_fg
-        mono_bg = args.mono_bg
-        cols = args.cols
-        rows = args.rows
-
-        if args.payload_b64:
-            try:
-                payload = json.loads(base64.b64decode(args.payload_b64).decode("utf-8"))
-                cmd = str(payload.get("cmd", cmd))
-                profile_name = str(payload.get("profile", profile_name))
-                color_mode = str(payload.get("colorMode", color_mode))
-                mono_fg = str(payload.get("monoFg", mono_fg))
-                mono_bg = str(payload.get("monoBg", mono_bg))
-                cols = int(payload.get("cols", cols))
-                rows = int(payload.get("rows", rows))
-            except Exception as exc:
-                print(json.dumps({"error": f"Invalid payload: {exc}"}))
-                return 0
-
-        cmd = cmd.strip()
-        if not cmd:
-            cmd = "fastfetch"
+        try:
+            cmd, profile_name, color_mode, mono_fg, mono_bg, cols, rows = (
+                parse_run_config(args)
+            )
+        except Exception as exc:
+            print(json.dumps({"error": f"Invalid payload: {exc}"}))
+            return 0
 
         is_monochrome = color_mode.strip().lower() == "monochrome"
         profile = resolve_profile(profile_name)
         palette = dict(profile["palette"])
-
         if is_monochrome:
             palette["foreground"] = normalize_hex_color(mono_fg, "#fcfcfc")
             palette["background"] = normalize_hex_color(mono_bg, "#1e1e1e")
+
+        profile_summary = build_profile_summary(profile, palette)
 
         try:
             raw_output, returncode = run_command_pty(cmd, cols=cols, rows=rows)
@@ -1057,16 +1993,7 @@ def main() -> int:
             print(
                 json.dumps(
                     {
-                        "profile": {
-                            "id": profile["id"],
-                            "name": profile["name"],
-                            "fontFamily": profile["fontFamily"],
-                            "fontSize": profile["fontSize"],
-                            "colorScheme": profile["colorScheme"],
-                            "opacity": profile["opacity"],
-                            "foreground": palette["foreground"],
-                            "background": palette["background"],
-                        },
+                        "profile": profile_summary,
                         "imageDataUri": "",
                         "richHtml": f'<div style="margin:0; white-space:pre; color:{err_color};">{html.escape(str(exc))}</div>',
                         "richBodyHtml": f'<span style="color:{err_color};">{html.escape(str(exc))}</span>',
@@ -1079,28 +2006,20 @@ def main() -> int:
             )
             return 0
 
-        cleaned_text, images = extract_osc1337_images(raw_output)
-        image_uri = str(images[0]["dataUri"]) if images else ""
-        rich_html, rich_body_html, plain_text = render_ansi_to_html(
-            cleaned_text,
+        term = VirtualTerminal(
+            cols=cols,
+            rows=rows,
             palette=palette,
             bold_intense=bool(profile.get("boldIntense", True)),
-            dedent_shared_margin=bool(images),
             monochrome=is_monochrome,
+            stream_viewport=False,
         )
+        term.feed(raw_output)
+        rich_html, rich_body_html, plain_text = term.render()
 
         result = {
-            "profile": {
-                "id": profile["id"],
-                "name": profile["name"],
-                "fontFamily": profile["fontFamily"],
-                "fontSize": profile["fontSize"],
-                "colorScheme": profile["colorScheme"],
-                "opacity": profile["opacity"],
-                "foreground": palette["foreground"],
-                "background": palette["background"],
-            },
-            "imageDataUri": image_uri,
+            "profile": profile_summary,
+            "imageDataUri": term.image_data_uri,
             "richHtml": rich_html,
             "richBodyHtml": rich_body_html,
             "plainText": plain_text,

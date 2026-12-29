@@ -64,7 +64,7 @@ KCM.SimpleKCM {
 
     function formatPollingHint(ms) {
         if (ms <= 0) {
-            return i18n("Manual only")
+            return i18n("Live / App-managed (0)")
         }
         if (ms < 1000) {
             return i18n("%1 ms", ms)
@@ -195,11 +195,11 @@ KCM.SimpleKCM {
             id: commandField
             Kirigami.FormData.label: i18n("Shell command:")
             Layout.fillWidth: true
-            placeholderText: "e.g. df -h, sensors, cal, ls --color=always, fastfetch"
+            placeholderText: "e.g. htop, df -h, sensors, cal, tail -f, fastfetch"
         }
 
         QQC2.Label {
-            text: i18n("Runs any shell command or pipeline in a PTY with ANSI colors and iTerm2 (OSC 1337) inline image support.")
+            text: i18n("Runs any shell command, pipeline, or live TUI app in a PTY with ANSI colors and iTerm2 (OSC 1337) inline image support.")
             font: Kirigami.Theme.smallFont
             opacity: 0.7
             wrapMode: Text.WordWrap
@@ -224,6 +224,14 @@ KCM.SimpleKCM {
                 text: configPage.formatPollingHint(configPage.cfg_pollingRateMs)
                 opacity: 0.75
             }
+        }
+
+        QQC2.Label {
+            text: i18n("Set to 0 for continuous TUI/streaming apps (e.g. htop, btop, top, tail -f) that refresh themselves, or one-shot commands refreshed manually.")
+            font: Kirigami.Theme.smallFont
+            opacity: 0.7
+            wrapMode: Text.WordWrap
+            Layout.fillWidth: true
         }
 
         Kirigami.Separator {
